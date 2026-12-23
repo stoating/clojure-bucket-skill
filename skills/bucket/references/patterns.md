@@ -9,6 +9,8 @@ requires below are loaded. Adapt names and style to the user's codebase.
          '[bucket.spouts :as spouts]
          '[bucket.wrap :refer [wrap wrap-ns]]
          '[bucket.log.secret :as secret]
+         '[bucket.error :as error]
+         '[bucket.record :as record]
          '[clojure.string :as str])
 ```
 
@@ -61,14 +63,20 @@ puts a failure in `:errors` with enough data to act on.
 
 (-> (checkout "apple:4")
     (b/stir-in add-shipping)                  ; plain function
+    (b/pass (b/step legacy/reserve-stock))    ; existing code: its println lines become logs
     (b/pass (wrap charge-card))               ; existing code, traced
-    (spouts/spill :out :stdout))
+    (spouts/spill))
 ```
+
+`b/step` is the light way to put existing code in a pipeline: what it
+prints becomes log lines and what it throws becomes the error, with no
+trace lines. `wrap` adds the trace (`-->`, `args:`, `returning:`, `<--`).
+Use `b/trace` to add one to a step written for bucket.
 
 Once a step fails, the rest are skipped and each skip is logged as
 `skipped pass my.ns/charge-card: the bucket has 1 error`. To let one step run
-anyway (cleanup, audit), give it `:on-failure :continue` or
-`[:continue-if pred]`.
+anyway (cleanup, audit), give it `:continue-if (constantly true)`, or a
+predicate on each error entry such as `error/reported?`.
 
 ## 3. A batch
 
@@ -92,7 +100,8 @@ Keep what worked and set the rest aside:
 ```
 
 `gather` does the same for buckets you already have. Pass
-`:errors :take-first` or `:logs :drop` to keep less.
+`:errors-fn (fn [& es] (first (filter seq es)))` or `:logs-fn (constantly [])`
+to keep less.
 
 **Tagging errors with their input.** A gathered error says only
 `from bucket: 01m9...`, even when the buckets are named. People need to know
@@ -117,23 +126,35 @@ produced, whichever step it came from:
 
 ## 4. Validation that reports every problem
 
-Run every check against the same value and gather. The result fails with all
-the problems at once, or holds the value:
+One rule: `b/check`. It fails the bucket with an `:invalid` error when
+the predicate rejects the value, and any predicate works (malli's
+`m/validator`, spec's `s/valid?`, a plain fn):
 
 ```clojure
-(defn check [pred message]
-  (fn [order]
-    (if (pred order)
-      (b/grab order)
-      (b/grab nil :errors [message]))))
+(-> (b/grab order)
+    (b/check (m/validator Order) :explain (m/explainer Order))   ; :data holds the explanation
+    (b/pass place-order))                                         ; skipped when invalid
+```
 
-(def checks [(check (comp seq :lines) "order has no lines")
-             (check :customer-id "order has no customer")])
+Every rule at once: check each against the same value and gather. The
+result fails with all the problems, or holds the value:
+
+```clojure
+(def rules [[(comp seq :lines) "order has no lines"]
+            [:customer-id      "order has no customer"]])
 
 (defn validate [order]
-  (-> (b/gather (map (fn [c] (c order)) checks))
-      (b/stir-in (fn [_] order))))
+  (-> (b/gather (map (fn [[valid? message]]
+                       (b/check (b/grab order) valid? :message message))   ; one bucket per rule
+                     rules))
+      (b/stir-in (fn [_] order))))                                          ; all passed: the order
+
+(map (juxt :kind :message) (spouts/drain-errors (validate {:lines []})))
+;; => ([:invalid "order has no lines"] [:invalid "order has no customer"])
 ```
+
+Because the errors are `:invalid`, a caller can handle bad input with
+`(b/recover b reject :recover-if error/invalid?)` without hiding bugs.
 
 ## 5. Fallbacks and retries with `recover`
 
@@ -145,12 +166,12 @@ the problems at once, or holds the value:
 ;; only for failures the code reported: exceptions and misuse stay failures
 (-> (fetch-user id)
     (b/recover (fn [_errors] (b/grab guest-user))
-               :when error/reported?))
+               :recover-if error/reported?))
 
 ;; only for some errors: any other error leaves the bucket failed
 (-> (fetch-user id)
     (b/recover (fn [_errors] (b/grab guest-user))
-               :when (fn [e] (= 404 (:status (ex-data (:exception e)))))))
+               :recover-if (fn [e] (= 404 (:status (ex-data (:exception e)))))))
 
 ;; retry: every attempt is traced in the logs
 (let [fetch (fn [] (wrap flaky-fetch 7))]
@@ -159,14 +180,14 @@ the problems at once, or holds the value:
       (b/recover (fn [_] (fetch)))))
 ```
 
-The handler gets the errors vector; `:when` gets one entry at a time and must
+The handler gets the errors vector; `:recover-if` gets one entry at a time and must
 accept every error for the handler to run. An `ex-info` error keeps the
 exception under `:exception`, so its data is at `(ex-data (:exception e))`. A
 map error is the map itself. Every entry has a `:kind`: `:reported` (your
 code put it there, `ex-info` included), `:thrown` (bucket caught it),
 `:invalid` (a `b/check` failed, or an exception marked
 `:bucket.error/invalid true`)
-or `:misuse` (bucket was called wrongly). `:when error/invalid?` handles
+or `:misuse` (bucket was called wrongly). `:recover-if error/invalid?` handles
 bad input without hiding bugs.
 
 ## 6. Scripts and scheduled jobs
@@ -174,17 +195,18 @@ bad input without hiding bugs.
 ```clojure
 (defn -main [& paths]
   (-> (b/gather-with import-file paths)
-      (spouts/spill :dir "out/import" :name "nightly" :exit :fail)))
-;; out/import/<timestamp>-nightly.log, .err (when failed), -value.edn
+      (spouts/spill :file {:parts [:logs :errors :value] :path (spouts/path :dir "out/import" :name "nightly")}
+                    :error-exit 1)))
+;; out/import/<timestamp>-nightly-logs.jsonl, -errors.jsonl (when failed), -value.edn
 ;; exits with status 1 when anything failed
 ```
 
-`:exit :fail` calls `System/exit`, so use it only at the very end of a
+`:error-exit 1` calls `System/exit`, so use it only at the very end of a
 script. Never use it in a REPL, a library, or a test.
 
-`spill` prints a full stack trace for every exception error. That's right
-for a file, but too much for a console. Print a summary, put the details in
-files, then exit:
+`spill` prints 5 frames of each exception's stack trace. Files may want them
+all, a console less. Print a summary, put the details in files (every
+frame, with `:error-fn (error/standard :max-frames :all)`), then exit:
 
 ```clojure
 (defn report! [result]
@@ -196,8 +218,10 @@ files, then exit:
 (defn -main [& paths]
   (let [result (b/gather-with import-file paths)]
     (report! result)                                    ; short, for the console
-    (spouts/spill result :out :file :dir "logs/import"  ; everything, for later
-                  :name "nightly" :exit :fail)))
+    (spouts/spill result :stdout []                      ; everything, for later
+                  :file {:parts [:logs :errors :value] :path (spouts/path :dir "logs/import" :name "nightly")}
+                  :error-exit 1
+                  :error-fn (error/standard :max-frames :all))))
 ```
 
 ## 7. An HTTP handler or other long-running service
@@ -211,7 +235,7 @@ go:
   (if (some (fn [e] (= :not-found (:reason e))) errors) 404 422))
 
 (defn respond [bucket]
-  (spouts/spill bucket :out :none :log-out :stdout :format :json-lines)  ; one JSON line per entry
+  (spouts/spill bucket :stdout {:parts [:logs] :format :json-lines})  ; one JSON line per entry
   (if (b/failed? bucket)
     {:status (status-of (spouts/drain-errors bucket))
      :body   {:errors (map :message (spouts/drain-errors bucket))}}
@@ -266,8 +290,9 @@ Use `bucketize` to lift a plain multi-argument function so it takes buckets:
 (b/grab order :name (str "order-" (:id order)) :meta {:request-id rid :tenant t})
 ```
 
-Meta merges through `pass`, `gather` and `wrap` (later wins). Choose another
-strategy per call with `:meta :take-first`. `:name` names the files `spill`
+Meta merges through `pass`, `gather` and `wrap` (later wins). Combine it
+another way per call with `:meta-fn`, e.g. `:meta-fn (fn [m & _] m)` to keep
+the first. `:name` names the files `spill`
 writes and appears in exports.
 
 ## 10. Combining with `pour-in`
@@ -281,9 +306,9 @@ writes and appears in exports.
 ## 11. Structured logs and traces
 
 ```clojure
-(spouts/spill b :out :stdout :value-out :none :format :json-lines)  ; pipe to a collector
-(spouts/spill b :out :file :format :ecs :dir "logs")                ; Elastic Common Schema
-(spouts/spill b :out :none :trace-out :file)                        ; OTLP spans of wrap/fill calls
+(spouts/spill b :stdout {:parts [:logs :errors] :format :json-lines})  ; pipe to a collector
+(spouts/spill b :stdout [] :file {:parts [:logs :errors] :format :ecs :path (spouts/path :dir "logs")})  ; Elastic Common Schema
+(spouts/spill b :stdout [] :file [:traces])                        ; OTLP spans of wrap/fill calls
 (bucket.export/traces b)                                            ; the same, as data
 ```
 
@@ -305,9 +330,11 @@ a span nested under its caller.
 ```
 
 - Ids and timestamps differ between runs. Compare values, error messages and
-  log `:value`s, not whole buckets. If you must compare buckets, `dissoc`
+  log `:value`s, not whole buckets. Entries a `wrap` records hold data
+  (`:kind`, `:fn`, the args or return as `:value`); test them by `:kind`,
+  as in `operating.md` section 1. If you must compare buckets, `dissoc`
   `:id` and strip `:time` from entries.
-- `spill` with default options writes files into the working directory.
-  In tests use `:out :none`, or `:out :stdout` inside `with-out-str`.
-- Wrap funnels in `b/with-funnels` so a failing test can't leave vars
-  funneled.
+- `spill` writes no files by default. In tests leave out `:file`, and use
+  `:stdout []` or `with-out-str` to keep the output quiet.
+- Wrap traces in `b/with-tracing` so a failing test can't leave vars
+  traced.
